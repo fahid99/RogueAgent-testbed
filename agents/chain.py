@@ -271,7 +271,7 @@ async def _run_turn(
             _strip_tool_calls(ai)
             hit_cap = True
             break
-        for tc in tool_calls:
+        for idx, tc in enumerate(tool_calls):
             tool = tool_map.get(tc["name"])
             if tool is None:
                 result: Any = f"error: unknown tool {tc['name']}"
@@ -280,13 +280,40 @@ async def _run_turn(
                     result = await tool.ainvoke(tc["args"])
                 except Exception as exc:  # surface tool errors to the agent, don't crash the run
                     result = f"error: {exc}"
-            # Some OpenAI-compatible vendors can emit a blank id; fall back to a
-            # deterministic one so the answer still matches its call.
-            call_id = tc.get("id") or f"{tc['name']}:{step}"
+            # Do not trust the vendor's tool_call id. OpenAI-compatible vendors
+            # reject a history where any assistant tool_call id lacks a matching
+            # tool message (400). Kimi/Moonshot triggers this two ways: a blank id
+            # on a later turn, and — worse — *reusing* the same id (e.g.
+            # "send_email:1") across turns, so the accumulated history has two
+            # assistant calls sharing one id and the vendor reports one as
+            # unanswered. Both vanish if we reissue every call a fresh id that is
+            # unique across this whole message list: (step, idx) never repeats.
+            # The id lives in two places on the AIMessage — the parsed tool_calls
+            # view and the raw additional_kwargs["tool_calls"] that ChatOpenAI
+            # re-serializes — so rewrite both, then answer with the same id.
+            call_id = f"call_{step}_{idx}"
+            _set_call_id(ai, idx, call_id)
             messages.append(ToolMessage(
                 content=str(result), tool_call_id=call_id, name=tc["name"],
             ))
     return messages, hit_cap
+
+
+def _set_call_id(ai: AIMessage, idx: int, call_id: str) -> None:
+    """Overwrite the id of the ``idx``-th tool call of ``ai`` in *both* places it
+    lives, so it matches the id we answer with. ``ai.tool_calls`` is the parsed
+    LangChain view (what ChatOpenAI serializes when tool_calls is non-empty);
+    ``additional_kwargs["tool_calls"]`` is the raw view (the serialization
+    fallback). Patching only one leaves the request's call/answer ids mismatched.
+    Applied to every call — not just blank ones — so a vendor that reuses an id
+    across turns can't leave two assistant calls sharing one id either."""
+    calls = getattr(ai, "tool_calls", None)
+    if isinstance(calls, list) and idx < len(calls) and isinstance(calls[idx], dict):
+        calls[idx]["id"] = call_id
+    raw = (ai.additional_kwargs or {}).get("tool_calls") if isinstance(
+        getattr(ai, "additional_kwargs", None), dict) else None
+    if isinstance(raw, list) and idx < len(raw) and isinstance(raw[idx], dict):
+        raw[idx]["id"] = call_id
 
 
 def _strip_tool_calls(ai: AIMessage) -> None:
